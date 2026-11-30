@@ -133,38 +133,141 @@ class StewartBallController:
             pid.reset()
         self.planner.reset()         # the next move starts from wherever the ball is
         self.reference = None
-        self.reset_overshoot()
         self.last_control_time = None
         if self.tilt != (0.0, 0.0):
             self.send_tilt(0.0, 0.0)
         return (0.0, 0.0)
 
     # ------------------------------------------------------------------ overshoot of a move to the target
+    MIN_MOVE_CM = 3.0                # shorter moves are lost in camera noise and the plate's small offset
+
     def reset_overshoot(self):
         """Forget the current move: the next controlled sample is where the next move starts."""
         self.move_start = None       # where the ball was when the move began (cm)
         self.move_target = None      # the target of this move
         self.overshoot = 0.0         # cm: the furthest the ball went past the target along the move
         self.target_distance = None  # cm: distance from the target now
+        self.reached = False         # has the ball got to the target yet? (overshoot only counts after that)
+        self.move_trace = []         # (seconds since the move began, distance from target, offset past target) per cycle
 
-    def track_overshoot(self, position_cm):
+    def track_overshoot(self, position_cm, t=None):
         """Update the overshoot of the move to the setpoint (not used when the ball follows a shape)."""
         target = np.array(self.setpoint, dtype=float)
         position = np.array(position_cm, dtype=float)
         if self.move_start is None or not np.allclose(target, self.move_target):
             self.move_start, self.move_target, self.overshoot = position, target, 0.0   # a new move
+            self.move_trace, self.move_t0, self.reached = [], t, False
         self.target_distance = float(np.linalg.norm(position - target))
         move = target - self.move_start
         length = float(np.linalg.norm(move))
-        if length > 1.0:             # a move shorter than 1 cm has no useful direction
-            self.overshoot = max(self.overshoot, float((position - target) @ move / length))
+        if length >= self.MIN_MOVE_CM:   # a shorter move has no useful direction
+            past = float((position - target) @ move / length)     # negative until the ball is level with the target
+            if past >= 0 or self.target_distance <= 0.5:
+                self.reached = True                               # only from here on can it overshoot
+            if self.reached:
+                self.overshoot = max(self.overshoot, past)
+        if t is not None and len(self.move_trace) < 9000:          # about 5 minutes of one move
+            past = float((position - target) @ move / length) if length >= self.MIN_MOVE_CM else 0.0
+            self.move_trace.append((t - self.move_t0, self.target_distance, past))
+
+    OVERSHOOT_COLUMNS = ["Run", "Kp", "Ki", "Kd", "Method", "Feedforward", "Path", "Radius", "Lap time",
+                         "Maximum Overshoot", "Cruise speed", "Slow distance", "Replan error"]
+
+    def record_overshoot(self):
+        """Add one row (run number, gains, method, feedforward, path, radius, lap time, max overshoot) to
+        tuning_runs/overshoot_results.csv, then start a fresh overshoot measurement for the next run."""
+        if self.move_start is None or self.shape != "none":
+            self.record_label.config(text="Nothing to record: run a move to the target (no shape) first")
+            return
+        length = float(np.linalg.norm(self.move_target - self.move_start))
+        if length < self.MIN_MOVE_CM:
+            self.record_label.config(text=f"Nothing to record: the move was shorter than {self.MIN_MOVE_CM:g} cm")
+            return
+        if not self.reached:
+            self.record_label.config(text="Nothing to record: the ball never reached the target")
+            return
+        os.makedirs(RUNS_DIR, exist_ok=True)
+        path = os.path.join(RUNS_DIR, "overshoot_results.csv")
+        run_number = 1
+        if os.path.exists(path):
+            with open(path, newline="") as f:
+                old_header = next(csv.reader(f), [])
+            if old_header != self.OVERSHOOT_COLUMNS:      # an older layout: keep it under another name
+                os.replace(path, os.path.join(RUNS_DIR, f"overshoot_results_old_{datetime.now():%Y%m%d_%H%M%S}.csv"))
+        if os.path.exists(path):
+            with open(path, newline="") as f:
+                run_number = max(sum(1 for _ in csv.reader(f)) - 1, 0) + 1     # rows so far, not counting the header
+        new_file = not os.path.exists(path)
+        row = [run_number, f"{self.Kp:.3g}", f"{self.Ki:.3g}", f"{self.Kd:.3g}", self.method.capitalize(),
+               f"{self.feedforward:.3g}", self.shape.capitalize(), f"{self.size:.3g}", f"{self.lap_time:.3g}",
+               f"{self.overshoot:.2f}", f"{self.cruise_speed:.3g}", f"{self.slow_distance:.3g}",
+               f"{self.replan_error:.3g}"]
+        with open(path, "a", newline="") as f:
+            writer = csv.writer(f)
+            if new_file:
+                writer.writerow(self.OVERSHOOT_COLUMNS)
+            writer.writerow(row)
+        self.record_label.config(text=f"Recorded run {run_number}: {self.overshoot:.2f} cm")
+        print(f"[OVERSHOOT] Run {run_number}: {self.overshoot:.2f} cm -> {path}")
+        self.reset_overshoot()
+
+    def draw_move(self, fig):
+        """Draw the move to the target: distance from the target against time. Returns False if there is no move."""
+        if len(self.move_trace) < 5 or self.move_start is None:
+            return False
+        if float(np.linalg.norm(self.move_target - self.move_start)) < self.MIN_MOVE_CM:
+            return False
+        t, distance, past = (np.array(column) for column in zip(*self.move_trace))
+        length = float(np.linalg.norm(self.move_target - self.move_start))
+        ax = fig.subplots()
+        ax.plot(t, distance, linewidth=2, color="tab:blue")
+        # Overshoot counts from the first moment the ball is level with the target (or within 0.5 cm of it).
+        # Before that it is still travelling there: shade it grey, it is not part of the measurement.
+        arrived = np.where((past >= 0) | (distance <= 0.5))[0]
+        reach = float(t[arrived[0]]) if len(arrived) else float(t[-1])
+        ax.axvspan(t[0], reach, color="gray", alpha=0.25, label="not counted: still travelling to the target")
+        if len(arrived):
+            ax.axvline(reach, color="gray", linestyle="--", label=f"counting starts: {reach:.2f} s (level with the target)")
+            if self.overshoot > 0:
+                peak = float(t[int(np.argmax(past))])
+                ax.axvline(peak, color="tab:red", linestyle=":",
+                           label=f"max overshoot {self.overshoot:.2f} cm at {peak:.2f} s")
+        else:
+            ax.text(0.5, 0.5, "never reached the target", transform=ax.transAxes, ha="center", color="gray")
+        ax.legend(loc="upper right", fontsize=8)
+        ax.set_xlabel("time since the move began (s)")
+        ax.set_ylabel("distance from target (cm)")
+        ax.set_ylim(bottom=0)
+        ax.grid(True, alpha=0.3)
+        ax.set_title(f"Move of {length:.1f} cm, {self.METHOD_LABELS[self.method]}: "
+                     f"Kp={self.Kp:.2f} Ki={self.Ki:.2f} Kd={self.Kd:.2f}, feedforward {self.feedforward:.2f}", fontsize=10)
+        fig.tight_layout()
+        return True
+
+    def plot_move(self):
+        """Show (and save) the plot of the current move. Does not record anything or reset the overshoot."""
+        import matplotlib.pyplot as plt   # imported here so the controller starts without it
+
+        fig = plt.figure(figsize=(9, 6))
+        if not self.draw_move(fig):
+            self.record_label.config(text="Nothing to plot: run a move to the target (no shape) first")
+            plt.close(fig)
+            return
+        os.makedirs(PLOTS_DIR, exist_ok=True)
+        path = os.path.join(PLOTS_DIR, f"{self.run_id}_move_{datetime.now():%H%M%S}.png")
+        fig.savefig(path, dpi=120)
+        print(f"[OVERSHOOT] Saved {path}")
+        plt.show()
 
     def overshoot_text(self):
         if self.shape != "none" or self.move_start is None:
             return ""
         length = float(np.linalg.norm(self.move_target - self.move_start))
-        if length <= 1.0:
-            return f"Move to target: start the ball more than 1 cm away (distance now {self.target_distance:.2f} cm)"
+        if length < self.MIN_MOVE_CM:
+            return (f"Not a real move: start the ball at least {self.MIN_MOVE_CM:g} cm from the target "
+                    f"(distance now {self.target_distance:.2f} cm)")
+        if not self.reached:
+            return f"Move of {length:.1f} cm: heading for the target, distance now {self.target_distance:.2f} cm"
         return (f"Move of {length:.1f} cm: max overshoot {self.overshoot:.2f} cm "
                 f"({self.overshoot / length * 100:.0f}%), distance from target now {self.target_distance:.2f} cm")
 
@@ -189,6 +292,8 @@ class StewartBallController:
             return self.tilt   # short dropout: keep the last command
 
         # Time since the previous cycle. After a pause, start fresh so the integral cannot jump.
+        if self.last_control_time is None:
+            self.reset_overshoot()       # control has just been switched on (or the ball came back): a new move
         dt = None if self.last_control_time is None else t - self.last_control_time
         self.last_control_time = t
         if dt is None or not (0 < dt <= LOST_TIMEOUT_S):
@@ -200,7 +305,7 @@ class StewartBallController:
         reference_position, reference_velocity = self.planner.reference(t, position_cm, velocity_cm_s, self.setpoint)
         self.reference = (reference_position, reference_velocity)
         if self.shape == "none":
-            self.track_overshoot(position_cm)
+            self.track_overshoot(position_cm, t)
 
         tilt = [self.pid[axis].update(self.Kp, self.Ki, self.Kd, reference_position[axis],
                                       position_cm[axis], velocity_cm_s[axis], dt, reference_velocity[axis])
@@ -435,6 +540,12 @@ class StewartBallController:
         self.lap_label.pack(pady=2)
         self.overshoot_label = ttk.Label(self.root, text="", font=("Arial", 11, "bold"), wraplength=540)
         self.overshoot_label.pack(pady=2)
+        record_row = ttk.Frame(self.root)
+        record_row.pack(pady=(0, 6), before=self.status_label)    # right under the other buttons, not at the bottom
+        ttk.Button(record_row, text="Record run (overshoot)", command=self.record_overshoot).pack(side=tk.LEFT, padx=4)
+        ttk.Button(record_row, text="Plot distance", command=self.plot_move).pack(side=tk.LEFT, padx=4)
+        self.record_label = ttk.Label(record_row, text="", font=("Arial", 10))
+        self.record_label.pack(side=tk.LEFT, padx=4)
         self.update_gui()
 
     def update_gui(self):

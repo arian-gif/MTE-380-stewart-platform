@@ -100,7 +100,7 @@ class SessionController(StewartBallController):
     # ---- GUI
     def create_gui(self):
         super().create_gui()
-        self.root.geometry("560x720")
+        self.root.geometry("560x880")
         panel = ttk.LabelFrame(self.root, text=f"Session: {self.total_runs} runs")
         panel.pack(fill=tk.X, padx=10, pady=4)
         row = ttk.Frame(panel)
