@@ -34,7 +34,8 @@ from ball_detection import (BallDetector, BallTracker, CAPTURE_SIZE, PROCESS_SIZ
                             CONFIG_PATH, HERE, fit_square)
 from metrics import distance_to_path, tracking_errors
 from pid import AxisPID
-from trajectory import SHAPES, make_planner, relevant_settings, shape_outline, tilt_for_acceleration
+from slider_entry import make_entry
+from trajectory import CONTINUOUS, SHAPES, make_planner, relevant_settings, shape_outline, tilt_for_acceleration
 
 LEVEL_ALPHA, LEVEL_BETA = 90.0, 90.0   # platform angles for a level plate
 MAX_TILT_DEG = 10.0                    # the platform accepts alpha and beta within 90 +/- 10
@@ -74,9 +75,9 @@ class StewartBallController:
 
         # PID gains (set by the sliders). Starting point from the ball's physics: a rolling ball
         # accelerates about 12 cm/s^2 per degree of tilt; tune on the real platform from here.
-        self.Kp = 0.3
-        self.Ki = 0.05
-        self.Kd = 0.35
+        self.Kp = 0.65
+        self.Ki = 0.5
+        self.Kd = 0.5
         self.setpoint = [0.0, 0.0]               # cm from the plate centre
         self.pid = [AxisPID(), AxisPID()]        # x axis, y axis
 
@@ -84,20 +85,21 @@ class StewartBallController:
         #   "step"        the PID aims straight at the setpoint
         #   "trajectory"  a smooth path to the setpoint is planned when the move starts and the PID follows it
         #   "update"      the same, replanned from the measured ball state every replan_interval seconds
-        self.method = "step"
+        self.method = "trajectory"
         self.duration = 3.0                      # s, planned length of a move (trajectory methods)
         self.replan_interval = 0.5               # s, how often the path is replanned ("update")
-        self.feedforward = 0.0                   # 0 = PID only, 1 = also tilt for the planned acceleration
+        self.feedforward = 0.25                # 0 = PID only, 1 = also tilt for the planned acceleration
         # The path the ball follows: "none" = stop at the setpoint, or go round a shape centred on the setpoint
         # (line, triangle, square, circle, infinity)
-        self.shape = "none"
-        self.size = 4.0                          # cm, radius of the shape (centre to corner)
+        self.shape = "circle"
+        self.size = 8.0                         # cm, radius of the shape (centre to corner)
         self.lap_time = 10.0                     # s, one lap of a circle or infinity sign
         self.cruise_speed = 8.0                  # cm/s, top speed of "Trajectory to centre"
         self.slow_distance = 4.0                 # cm from the target where "Trajectory to centre" starts slowing down
         self.replan_error = 3.0                  # cm: "Trajectory to centre" replans when the ball is this far off its plan (0 = never)
         self.planner = self.new_planner()
         self.reference = None                    # (position, velocity) the PID is aiming at, None when not controlling
+        self.reset_overshoot()
 
         # Controller state
         self.enabled = False                     # control is off until you tick the box
@@ -136,6 +138,139 @@ class StewartBallController:
             self.send_tilt(0.0, 0.0)
         return (0.0, 0.0)
 
+    # ------------------------------------------------------------------ overshoot of a move to the target
+    MIN_MOVE_CM = 3.0                # shorter moves are lost in camera noise and the plate's small offset
+
+    def reset_overshoot(self):
+        """Forget the current move: the next controlled sample is where the next move starts."""
+        self.move_start = None       # where the ball was when the move began (cm)
+        self.move_target = None      # the target of this move
+        self.overshoot = 0.0         # cm: the furthest the ball went past the target along the move
+        self.target_distance = None  # cm: distance from the target now
+        self.reached = False         # has the ball got to the target yet? (overshoot only counts after that)
+        self.move_trace = []         # (seconds since the move began, distance from target, offset past target) per cycle
+
+    def track_overshoot(self, position_cm, t=None):
+        """Update the overshoot of the move to the setpoint (not used when the ball follows a shape)."""
+        target = np.array(self.setpoint, dtype=float)
+        position = np.array(position_cm, dtype=float)
+        if self.move_start is None or not np.allclose(target, self.move_target):
+            self.move_start, self.move_target, self.overshoot = position, target, 0.0   # a new move
+            self.move_trace, self.move_t0, self.reached = [], t, False
+        self.target_distance = float(np.linalg.norm(position - target))
+        move = target - self.move_start
+        length = float(np.linalg.norm(move))
+        if length >= self.MIN_MOVE_CM:   # a shorter move has no useful direction
+            past = float((position - target) @ move / length)     # negative until the ball is level with the target
+            if past >= 0 or self.target_distance <= 0.5:
+                self.reached = True                               # only from here on can it overshoot
+            if self.reached:
+                self.overshoot = max(self.overshoot, past)
+        if t is not None and len(self.move_trace) < 9000:          # about 5 minutes of one move
+            past = float((position - target) @ move / length) if length >= self.MIN_MOVE_CM else 0.0
+            self.move_trace.append((t - self.move_t0, self.target_distance, past))
+
+    OVERSHOOT_COLUMNS = ["Run", "Kp", "Ki", "Kd", "Method", "Feedforward", "Path", "Radius", "Lap time",
+                         "Maximum Overshoot", "Cruise speed", "Slow distance", "Replan error"]
+
+    def record_overshoot(self):
+        """Add one row (run number, gains, method, feedforward, path, radius, lap time, max overshoot) to
+        tuning_runs/overshoot_results.csv, then start a fresh overshoot measurement for the next run."""
+        if self.move_start is None or self.shape != "none":
+            self.record_label.config(text="Nothing to record: run a move to the target (no shape) first")
+            return
+        length = float(np.linalg.norm(self.move_target - self.move_start))
+        if length < self.MIN_MOVE_CM:
+            self.record_label.config(text=f"Nothing to record: the move was shorter than {self.MIN_MOVE_CM:g} cm")
+            return
+        if not self.reached:
+            self.record_label.config(text="Nothing to record: the ball never reached the target")
+            return
+        os.makedirs(RUNS_DIR, exist_ok=True)
+        path = os.path.join(RUNS_DIR, "overshoot_results.csv")
+        run_number = 1
+        if os.path.exists(path):
+            with open(path, newline="") as f:
+                old_header = next(csv.reader(f), [])
+            if old_header != self.OVERSHOOT_COLUMNS:      # an older layout: keep it under another name
+                os.replace(path, os.path.join(RUNS_DIR, f"overshoot_results_old_{datetime.now():%Y%m%d_%H%M%S}.csv"))
+        if os.path.exists(path):
+            with open(path, newline="") as f:
+                run_number = max(sum(1 for _ in csv.reader(f)) - 1, 0) + 1     # rows so far, not counting the header
+        new_file = not os.path.exists(path)
+        row = [run_number, f"{self.Kp:.3g}", f"{self.Ki:.3g}", f"{self.Kd:.3g}", self.method.capitalize(),
+               f"{self.feedforward:.3g}", self.shape.capitalize(), f"{self.size:.3g}", f"{self.lap_time:.3g}",
+               f"{self.overshoot:.2f}", f"{self.cruise_speed:.3g}", f"{self.slow_distance:.3g}",
+               f"{self.replan_error:.3g}"]
+        with open(path, "a", newline="") as f:
+            writer = csv.writer(f)
+            if new_file:
+                writer.writerow(self.OVERSHOOT_COLUMNS)
+            writer.writerow(row)
+        self.record_label.config(text=f"Recorded run {run_number}: {self.overshoot:.2f} cm")
+        print(f"[OVERSHOOT] Run {run_number}: {self.overshoot:.2f} cm -> {path}")
+        self.reset_overshoot()
+
+    def draw_move(self, fig):
+        """Draw the move to the target: distance from the target against time. Returns False if there is no move."""
+        if len(self.move_trace) < 5 or self.move_start is None:
+            return False
+        if float(np.linalg.norm(self.move_target - self.move_start)) < self.MIN_MOVE_CM:
+            return False
+        t, distance, past = (np.array(column) for column in zip(*self.move_trace))
+        length = float(np.linalg.norm(self.move_target - self.move_start))
+        ax = fig.subplots()
+        ax.plot(t, distance, linewidth=2, color="tab:blue")
+        # Overshoot counts from the first moment the ball is level with the target (or within 0.5 cm of it).
+        # Before that it is still travelling there: shade it grey, it is not part of the measurement.
+        arrived = np.where((past >= 0) | (distance <= 0.5))[0]
+        reach = float(t[arrived[0]]) if len(arrived) else float(t[-1])
+        ax.axvspan(t[0], reach, color="gray", alpha=0.25, label="not counted: still travelling to the target")
+        if len(arrived):
+            ax.axvline(reach, color="gray", linestyle="--", label=f"counting starts: {reach:.2f} s (level with the target)")
+            if self.overshoot > 0:
+                peak = float(t[int(np.argmax(past))])
+                ax.axvline(peak, color="tab:red", linestyle=":",
+                           label=f"max overshoot {self.overshoot:.2f} cm at {peak:.2f} s")
+        else:
+            ax.text(0.5, 0.5, "never reached the target", transform=ax.transAxes, ha="center", color="gray")
+        ax.legend(loc="upper right", fontsize=8)
+        ax.set_xlabel("time since the move began (s)")
+        ax.set_ylabel("distance from target (cm)")
+        ax.set_ylim(bottom=0)
+        ax.grid(True, alpha=0.3)
+        ax.set_title(f"Move of {length:.1f} cm, {self.METHOD_LABELS[self.method]}: "
+                     f"Kp={self.Kp:.2f} Ki={self.Ki:.2f} Kd={self.Kd:.2f}, feedforward {self.feedforward:.2f}", fontsize=10)
+        fig.tight_layout()
+        return True
+
+    def plot_move(self):
+        """Show (and save) the plot of the current move. Does not record anything or reset the overshoot."""
+        import matplotlib.pyplot as plt   # imported here so the controller starts without it
+
+        fig = plt.figure(figsize=(9, 6))
+        if not self.draw_move(fig):
+            self.record_label.config(text="Nothing to plot: run a move to the target (no shape) first")
+            plt.close(fig)
+            return
+        os.makedirs(PLOTS_DIR, exist_ok=True)
+        path = os.path.join(PLOTS_DIR, f"{self.run_id}_move_{datetime.now():%H%M%S}.png")
+        fig.savefig(path, dpi=120)
+        print(f"[OVERSHOOT] Saved {path}")
+        plt.show()
+
+    def overshoot_text(self):
+        if self.shape != "none" or self.move_start is None:
+            return ""
+        length = float(np.linalg.norm(self.move_target - self.move_start))
+        if length < self.MIN_MOVE_CM:
+            return (f"Not a real move: start the ball at least {self.MIN_MOVE_CM:g} cm from the target "
+                    f"(distance now {self.target_distance:.2f} cm)")
+        if not self.reached:
+            return f"Move of {length:.1f} cm: heading for the target, distance now {self.target_distance:.2f} cm"
+        return (f"Move of {length:.1f} cm: max overshoot {self.overshoot:.2f} cm "
+                f"({self.overshoot / length * 100:.0f}%), distance from target now {self.target_distance:.2f} cm")
+
     # ------------------------------------------------------------------ one control cycle
     def control_step(self, t, found, position_cm, velocity_cm_s):
         """One control cycle. Returns the (tilt_x, tilt_y) in degrees now applied to the plate."""
@@ -157,6 +292,8 @@ class StewartBallController:
             return self.tilt   # short dropout: keep the last command
 
         # Time since the previous cycle. After a pause, start fresh so the integral cannot jump.
+        if self.last_control_time is None:
+            self.reset_overshoot()       # control has just been switched on (or the ball came back): a new move
         dt = None if self.last_control_time is None else t - self.last_control_time
         self.last_control_time = t
         if dt is None or not (0 < dt <= LOST_TIMEOUT_S):
@@ -167,6 +304,8 @@ class StewartBallController:
         # Where should the ball be now? The planner decides (for the step method it is just the setpoint)
         reference_position, reference_velocity = self.planner.reference(t, position_cm, velocity_cm_s, self.setpoint)
         self.reference = (reference_position, reference_velocity)
+        if self.shape == "none":
+            self.track_overshoot(position_cm, t)
 
         tilt = [self.pid[axis].update(self.Kp, self.Ki, self.Kd, reference_position[axis],
                                       position_cm[axis], velocity_cm_s[axis], dt, reference_velocity[axis])
@@ -208,6 +347,7 @@ class StewartBallController:
         self.method = method
         self.planner = self.new_planner()
         self.reference = None
+        self.reset_overshoot()
 
     def set_shape(self, shape):
         """Switch the path ("none", "triangle", "circle", ...). The next move starts fresh."""
@@ -217,6 +357,7 @@ class StewartBallController:
                                     replan_error=self.replan_error)
         self.shape = shape      # after the planner, so the camera thread never sees a shape without its planner
         self.reference = None
+        self.reset_overshoot()
 
     # ------------------------------------------------------------------ threads
     def camera_thread(self):
@@ -304,9 +445,9 @@ class StewartBallController:
         row = ttk.Frame(frame)          # the slider and its value side by side, to save height
         row.pack()
         ttk.Scale(row, from_=low, to=high, variable=var, orient=tk.HORIZONTAL, length=380).pack(side=tk.LEFT, pady=3)
-        value_label = ttk.Label(row, text="", font=("Arial", 11), width=18)
-        value_label.pack(side=tk.LEFT)
-        self.sliders[name] = (var, value_label)
+        entry = make_entry(row, var, low, high, width=8)    # type a value instead of dragging
+        entry.pack(side=tk.LEFT, padx=6)
+        self.sliders[name] = (var, entry)
         self.slider_frames.setdefault(parent, []).append((name, frame))
 
     # slider name -> the planner setting it changes (see trajectory.relevant_settings)
@@ -329,7 +470,7 @@ class StewartBallController:
         """Build the Tkinter window: gain and setpoint sliders, enable box, buttons and status."""
         self.root = tk.Tk()
         self.root.title("Stewart Platform PID Controller")
-        self.root.geometry("560x620")
+        self.root.geometry("560x700")
         ttk.Label(self.root, text="PID Gains (both axes)", font=("Arial", 16, "bold")).pack(pady=8)
 
         # Two tabs: the PID gains and target as before, and the trajectory settings on a second tab.
@@ -362,7 +503,7 @@ class StewartBallController:
         self.add_slider("Cruise", "Cruise speed (cm/s)", self.cruise_speed, 2, 20, method_tab)
         self.add_slider("Slow", "Start slowing down this far from the target (cm)", self.slow_distance, 1, 10, method_tab)
         self.add_slider("ReplanError", "Replan when this far off the plan (cm, 0 = never)", self.replan_error, 0, 6, method_tab)
-        self.add_slider("Feedforward", "Acceleration feedforward (0 = PID only, 1 = full)", self.feedforward, 0, 1, method_tab)
+        self.add_slider("Feedforward", "Acceleration feedforward (0 = PID only, 1 = full, up to 3)", self.feedforward, 0, 3, method_tab)
 
         ttk.Label(path_tab, text="Path (centred on the setpoint)", font=("Arial", 12, "bold")).pack(pady=(10, 4))
         self.shape_var = tk.StringVar(value=self.shape)
@@ -395,6 +536,16 @@ class StewartBallController:
         self.ball_label.pack()
         self.tilt_label = ttk.Label(self.root, text="", font=("Arial", 11))
         self.tilt_label.pack()
+        self.lap_label = ttk.Label(self.root, text="", font=("Arial", 12, "bold"))
+        self.lap_label.pack(pady=2)
+        self.overshoot_label = ttk.Label(self.root, text="", font=("Arial", 11, "bold"), wraplength=540)
+        self.overshoot_label.pack(pady=2)
+        record_row = ttk.Frame(self.root)
+        record_row.pack(pady=(0, 6), before=self.status_label)    # right under the other buttons, not at the bottom
+        ttk.Button(record_row, text="Record run (overshoot)", command=self.record_overshoot).pack(side=tk.LEFT, padx=4)
+        ttk.Button(record_row, text="Plot distance", command=self.plot_move).pack(side=tk.LEFT, padx=4)
+        self.record_label = ttk.Label(record_row, text="", font=("Arial", 10))
+        self.record_label.pack(side=tk.LEFT, padx=4)
         self.update_gui()
 
     def update_gui(self):
@@ -425,8 +576,8 @@ class StewartBallController:
             if hasattr(self.planner, attribute):
                 setattr(self.planner, attribute, getattr(self, attribute))
         self.enabled = self.enable_var.get()
-        for name, (var, label) in self.sliders.items():
-            label.config(text=f"{name}: {var.get():.2f}")
+        for var, entry in self.sliders.values():
+            entry.show()
 
         self.status_label.config(text=f"State: {self.status}")
         position = self.position_cm
@@ -434,7 +585,23 @@ class StewartBallController:
                                else f"Ball: x = {position[0]:.1f} cm, y = {position[1]:.1f} cm")
         tilt = self.tilt or (0.0, 0.0)
         self.tilt_label.config(text=f"Tilt: x = {tilt[0]:.1f} deg, y = {tilt[1]:.1f} deg")
+        self.lap_label.config(text=self.lap_text())
+        self.overshoot_label.config(text=self.overshoot_text())
         self.root.after(50, self.update_gui)
+
+    def lap_text(self):
+        """Which lap of the shape the ball is on (blank when there is no shape or control is off)."""
+        planner = self.planner
+        if self.shape == "none" or not hasattr(planner, "laps") or self.reference is None:
+            return ""
+        if self.shape in CONTINUOUS:
+            if planner.lap_start is None:
+                return "Going to the start of the shape"
+            lap = planner.effective_lap_time()
+            tau = max(time.time() - planner.lap_start, 0.0)
+            return f"Lap {int(tau // lap) + 1}   ({(tau % lap) / lap * 100:.0f}% round)"
+        from trajectory import polygon_vertices
+        return f"Lap {planner.laps + 1}   (heading for corner {planner.corner + 1} of {len(polygon_vertices(self.shape, self.size))})"
 
     def level_button(self):
         """Turn control off and level the platform."""
@@ -445,6 +612,7 @@ class StewartBallController:
     def planner_reset(self):
         """Start the move again from where the ball is now."""
         self.planner.reset()
+        self.reset_overshoot()
 
     def reset_integral(self):
         for pid in self.pid:

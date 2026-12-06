@@ -17,6 +17,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
 from twin import METHODS, SHAPES, Settings, draw, relevant_settings, run, summary
+from slider_entry import make_entry     # twin.py has put ball_tracking/ on the path
 
 # (Settings field, label, low, high, is_integer)
 SLIDERS = [
@@ -30,7 +31,7 @@ SLIDERS = [
     ("Controller", [("kp", "Kp (deg per cm)", 0, 3, False),
                     ("ki", "Ki", 0, 1, False),
                     ("kd", "Kd (deg per cm/s)", 0, 2, False),
-                    ("feedforward", "Acceleration feedforward", 0, 1, False)]),
+                    ("feedforward", "Acceleration feedforward", 0, 3, False)]),
     ("Ball start", [("start_x", "Start x (cm)", -12, 12, False),
                     ("start_y", "Start y (cm)", -12, 12, False),
                     ("velocity_x", "Start velocity x (cm/s)", -30, 30, False),
@@ -120,14 +121,12 @@ class TwinGui:
                           command=lambda _v, n=name: self.update_label(n))
         scale.pack(side=tk.LEFT)
         scale.bind("<ButtonRelease-1>", lambda event: self.maybe_run())
-        value_label = ttk.Label(row, width=7)
-        value_label.pack(side=tk.LEFT, padx=6)
-        self.vars[name], self.labels[name], self.integer[name] = var, value_label, integer
-        self.update_label(name)
+        entry = make_entry(row, var, low, high, integer=integer, on_commit=self.maybe_run)   # type a value
+        entry.pack(side=tk.LEFT, padx=6)
+        self.vars[name], self.labels[name], self.integer[name] = var, entry, integer
 
     def update_label(self, name):
-        value = self.vars[name].get()
-        self.labels[name].config(text=f"{int(round(value))}" if self.integer[name] else f"{value:.2f}")
+        self.labels[name].show()
 
     def get(self, name):
         value = self.vars[name].get()

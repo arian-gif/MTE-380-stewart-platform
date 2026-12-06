@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-11-19T18:41:56.340877",
+  "timestamp": "2026-11-30T17:08:09.150046",
   "plate_radius_m": 0.135,
   "camera": {
     "index": 1,
@@ -8,20 +8,20 @@
   },
   "ball_detection": {
     "lower_hsv": [
-      8.0,
-      177.95,
-      96.0
+      12.0,
+      214.0,
+      126.0
     ],
     "upper_hsv": [
-      25.0,
+      26.0,
       255.0,
-      177.0
+      178.0
     ],
-    "min_radius_px": 10.845555305480957,
-    "max_radius_px": 32.53666591644287
+    "min_radius_px": 5.0,
+    "max_radius_px": 100.0
   },
   "calibration": {
-    "pixel_to_meter_ratio": 0.0007941176470588236,
+    "pixel_to_meter_ratio": 0.0007848837209302326,
     "plate_center_px": [
       320,
       180

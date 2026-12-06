@@ -9,6 +9,7 @@ Run everything from the project root with the project's virtual environment (`.v
 | Command | What it does |
 |---|---|
 | `python digital_twin/twin_gui.py` | Sliders for everything, live plots (path, pointwise and cross-track error, tilt). Tick "Keep previous runs" to overlay a change on the old runs |
+| `python digital_twin/twin_zn.py` | Ziegler-Nichols tuning (second method) on the simulated ball: raise Kp, see the oscillation period and trend, record Kcr and Pcr, apply the P / PI / PID gains; "Find Kcr automatically" scans for it |
 | `python digital_twin/run_twin.py` | One run from the command line (defaults: Trajectory from 10 cm to the centre) |
 | `python digital_twin/run_twin.py --compare step,trajectory,update` | The same settings with each method, overlaid |
 | `python digital_twin/run_twin.py --sweep kp=0.2,0.4,0.6,0.8` | One setting over a list of values (any field of `Settings` in `twin.py`) |
